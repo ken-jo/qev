@@ -3,9 +3,8 @@
 Evaluates the base checkpoint and one or more candidate deltas on a deterministic
 stratified sample of CV-Bench (nyu-visionx/CV-Bench, Apache-2.0, Cambrian-1):
 real photographs with multiple-choice counting, relation, depth and distance
-questions. No CV-Bench row was ever used for training or checkpoint selection, so
-a delta that only memorized the synthetic distribution shows up here. Models are
-compared in one process on the identical sample; the item conversion mirrors the
+questions. The probe excludes rows in the locked holdout before sampling. Models
+are compared in one process on the identical sample. The item conversion mirrors the
 mix-training item schema and is cached under --work-dir. Read paired deltas from one
 run rather than absolute scores across runs: near-tie questions flip between MPS runs
 and per-task absolutes move by several points.
@@ -14,6 +13,7 @@ and per-task absolutes move by several points.
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -24,10 +24,41 @@ from train_option_mix import evaluate
 
 REPO_ID = "nyu-visionx/CV-Bench"
 FILES = {
-    "2d": ("test_2d.jsonl", "test_2d.parquet"),
-    "3d": ("test_3d.jsonl", "test_3d.parquet"),
+    "2d": "test_2d.parquet",
+    "3d": "test_3d.parquet",
 }
 DEFAULT_QUOTAS = "Count=150,Relation=150,Depth=100,Distance=100"
+EXCLUSION_PATH = Path(__file__).resolve().parent / "data" / "cvbench-holdout-exclusion.json"
+CANONICALIZATION = "UTF-8 compact JSON array [CV-Bench revision, integer parquet idx]"
+
+
+def item_digest(revision, index):
+    key = json.dumps([revision, index], separators=(",", ":"))
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def load_exclusion(data):
+    manifest = json.loads(data)
+    fields = {"algorithm", "canonicalization", "revision", "count", "holdout_sha256", "digests"}
+    if not isinstance(manifest, dict) or manifest.keys() != fields:
+        raise ValueError("Invalid CV-Bench exclusion manifest fields")
+    digests = manifest["digests"]
+    if (
+        manifest["algorithm"] != "sha256"
+        or manifest["canonicalization"] != CANONICALIZATION
+        or not isinstance(manifest["revision"], str)
+        or not re.fullmatch(r"[0-9a-f]{40}", manifest["revision"])
+        or not isinstance(manifest["holdout_sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", manifest["holdout_sha256"])
+        or type(manifest["count"]) is not int
+        or not isinstance(digests, list)
+        or not all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d) for d in digests)
+        or digests != sorted(set(digests))
+        or not digests
+        or manifest["count"] != len(digests)
+    ):
+        raise ValueError("Invalid CV-Bench exclusion manifest values")
+    return manifest["revision"], set(digests)
 
 
 def quota_pairs(value):
@@ -64,45 +95,57 @@ def row_to_item(row, kind):
     }
 
 
-def download(kind, name):
-    return Path(hf_hub_download(repo_id=REPO_ID, filename=name, repo_type="dataset"))
+def download(name, revision):
+    return Path(
+        hf_hub_download(repo_id=REPO_ID, filename=name, repo_type="dataset", revision=revision)
+    )
 
 
 def build_sample(work_dir, quotas):
     """Materialize the sampled items (and images) under work_dir once, then reuse."""
-    stamp = {"quotas": quotas, "files": {k: v for k, v in FILES.items()}, "layout": 2}
+    exclusion_data = EXCLUSION_PATH.read_bytes()
+    revision, excluded_digests = load_exclusion(exclusion_data)
+    stamp = {
+        "quotas": [[task, limit] for task, limit in quotas.items()],
+        "files": FILES,
+        "layout": 3,
+        "exclusion_sha256": hashlib.sha256(exclusion_data).hexdigest(),
+    }
     stamp_path = work_dir / "sample.json"
     items_path = work_dir / "items.jsonl"
-    if stamp_path.exists() and json.loads(stamp_path.read_text()) == stamp and items_path.exists():
-        return items_path
+    if stamp_path.exists() and items_path.exists():
+        cached = json.loads(stamp_path.read_text())
+        if cached.get("inputs") == stamp:
+            return items_path, cached["excluded_count"]
     work_dir.mkdir(parents=True, exist_ok=True)
+    samples = {}
+    excluded_count = 0
+    for kind, parquet_name in FILES.items():
+        rows = _parquet_rows(download(parquet_name, revision))
+        eligible = [
+            row for row in rows if item_digest(revision, row["idx"]) not in excluded_digests
+        ]
+        excluded_count += len(rows) - len(eligible)
+        present = {row["task"] for row in eligible}
+        task_quotas = {task: n for task, n in quotas.items() if task in present}
+        samples[kind] = select_rows(eligible, task_quotas)
+
+    stamp_path.unlink(missing_ok=True)
     items = []
-    for kind, (jsonl_name, parquet_name) in FILES.items():
-        rows = _rows(download(kind, jsonl_name))
-        present = {task for task in quotas if any(r["task"] == task for r in rows)}
-        chosen = select_rows(rows, {task: quotas[task] for task in present})
-        images = {}
-        for row in _parquet_rows(download(kind, parquet_name)):
-            blob = row["image"]
-            images[row["filename"]] = blob["bytes"] if isinstance(blob, dict) else blob
+    for kind, chosen in samples.items():
         for row in chosen:
-            rel = f"img/{kind}/{row['task'].lower()}/{Path(row['filename']).name}"
-            dest = work_dir / rel
+            item = row_to_item(row, kind)
+            dest = work_dir / item["images"][0]
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(images[row["filename"]])
-            items.append(row_to_item(row, kind))
+            blob = row["image"]
+            dest.write_bytes(blob["bytes"] if isinstance(blob, dict) else blob)
+            items.append(item)
         print(f"cvbench {kind}: {len(chosen)} items", file=sys.stderr, flush=True)
     with open(items_path, "w", encoding="utf-8") as handle:
         for item in items:
             handle.write(json.dumps(item) + "\n")
-    stamp_path.write_text(json.dumps(stamp))
-    return items_path
-
-
-def _rows(path):
-    return [
-        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
-    ]
+    stamp_path.write_text(json.dumps({"inputs": stamp, "excluded_count": excluded_count}))
+    return items_path, excluded_count
 
 
 def _parquet_rows(path):
@@ -136,8 +179,10 @@ def main():
     args = parser.parse_args()
 
     quotas = quota_pairs(args.quotas)
-    items_path = build_sample(args.work_dir, quotas)
+    items_path, excluded_count = build_sample(args.work_dir, quotas)
     examples, _ = load_items([items_path], 0)
+    if not examples:
+        parser.error("no eligible CV-Bench rows for the requested quotas")
     groups = {}
     for example in examples:
         groups.setdefault(example["item"]["subtask"], []).append(example)
@@ -163,6 +208,7 @@ def main():
         row = {
             "model": tag or "base",
             "delta": str(delta) if delta else None,
+            "excluded_count": excluded_count,
             "overall": {"accuracy": total_right / total_n, "n": total_n},
             "per_task": per_task,
         }
