@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added `scripts/probe_transfer_cvbench.py`: a paired out-of-distribution transfer probe
+  that scores the base checkpoint and candidate deltas on a deterministic CV-Bench
+  sample (`nyu-visionx/CV-Bench`, Apache-2.0) in one process; near-tie questions flip
+  between MPS runs, so read paired deltas, not cross-run absolutes. `pyarrow` joined the
+  dev dependency group for the parquet image extraction. The probe pins the dataset
+  revision and excludes the locked holdout before sampling.
+
 - Bundled format-3 checkpoints support `backbone.layout: "root"`, recommended for
   new Hub releases so root `config.json` follows Hub conventions and enables download
   counting. Existing manifests default to `"subdir"`. Both layouts verify exact
